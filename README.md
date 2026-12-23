@@ -16,9 +16,12 @@
 
 打開 [sprite-sheet-tool](sprite-sheet-tool/) 資料夾裡的 index.html。詳細用法看[說明](sprite-sheet-tool/README.md)。
 
-## 怎麼下載
+## 怎麼玩
 
-按這一頁上方綠色的「Code」，選「Download ZIP」，解壓縮後就能用。需要新版的 Chrome 或 Edge。
+- 直接玩：點 GitHub 專案頁右邊「About」下面的網址，再點上面的 sprite-2-5d 或 sprite-sheet-tool。
+- 下載回去玩：按專案頁上方綠色的「Code」，選「Download ZIP」，解壓縮後雙擊 index.html。
+
+需要新版的 Chrome 或 Edge。
 
 ## 測試
 
