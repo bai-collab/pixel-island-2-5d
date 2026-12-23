@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>圖層堆疊的像素小島</title>
+<style>
+  :root { --panel: #232a42; --ink: #f3ecd8; --soft: #b9c0d4; --accent: #f2b84b; --edge: #0f1322; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #1a2036; color: var(--ink); font: 16px/1.5 "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+  canvas { position: fixed; left: 0; top: 0; display: block; image-rendering: pixelated; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  canvas:focus-visible { outline-offset: -3px; }
+  .panel { position: fixed; left: 16px; bottom: 16px; width: 268px; max-height: calc(100% - 32px); overflow: auto; padding: 14px; background: var(--panel); border: 2px solid var(--edge); }
+  .panel p { margin: 0 0 8px; color: var(--soft); font-size: 14px; }
+  .modes { display: grid; grid-template-columns: 1fr 1fr; margin-bottom: 10px; border: 2px solid var(--edge); }
+  .modes button { height: 40px; border: 0; background: #39425f; color: var(--ink); font: inherit; cursor: pointer; }
+  .modes button[aria-pressed=true] { background: var(--accent); color: #2a2010; font-weight: 700; }
+  .range { display: block; font-size: 14px; margin-bottom: 6px; }
+  .range input { display: block; width: 100%; height: 24px; accent-color: var(--accent); }
+  .check { display: flex; align-items: center; gap: 10px; min-height: 32px; font-size: 15px; }
+  .check input { width: 18px; height: 18px; accent-color: var(--accent); }
+  summary { min-height: 32px; padding-top: 4px; font-size: 15px; cursor: pointer; }
+  .swap { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding-top: 6px; font-size: 14px; }
+  .swap .all { grid-column: 1 / -1; }
+  .swap select, .swap input[type=number] { display: block; width: 100%; height: 36px; padding: 0 8px; border: 2px solid var(--edge); background: #39425f; color: var(--ink); font: inherit; }
+  .swap button { height: 40px; border: 2px solid var(--edge); background: #39425f; color: var(--ink); font: inherit; font-size: 15px; cursor: pointer; }
+  .panel .swap p { margin: 0; overflow-wrap: anywhere; }
+  .panel .swap p.bad { color: var(--accent); }
+  #fail { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; background: var(--panel); }
+  [hidden] { display: none !important; }
+  @media (max-width: 640px) {
+    .panel { left: 8px; right: 8px; bottom: 8px; width: auto; padding: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+    .modes, .panel p, details { grid-column: 1 / -1; margin-bottom: 6px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="view" tabindex="0" role="img" aria-label="用一層一層圖疊起來的像素小島，有房子、樹和走路的女孩。左右方向鍵可以轉鏡頭。"></canvas>
+<div class="panel" id="panel">
+  <div class="modes"><button id="day" type="button" aria-pressed="true">白天</button><button id="night" type="button" aria-pressed="false">晚上</button></div>
+  <p id="tip"></p>
+  <label class="range" id="sunBox">太陽的方向<input type="range" id="sun" min="0" max="360" step="2" value="215"></label>
+  <label class="range">把圖層拉開<input type="range" id="gap" min="0" max="1" step="0.02" value="0"></label>
+  <label class="check"><input type="checkbox" id="follow">鏡頭跟著女孩</label>
+  <label class="check"><input type="checkbox" id="walk" checked>女孩走路</label>
+  <label class="check"><input type="checkbox" id="spin">鏡頭自己轉</label>
+  <details id="swapBox">
+    <summary>換掉場景裡的東西</summary>
+    <div class="swap">
+      <label class="all">哪一樣東西<select id="kind"></select></label>
+      <button id="save" type="button">存成圖片</button><button id="load" type="button">讀入圖片</button>
+      <input type="file" id="file" accept="image/*" hidden>
+      <label class="cut">欄（橫的幾格）<input type="number" id="cols" min="1" max="999"></label><label class="cut">列（直的幾排）<input type="number" id="rows" min="1" max="999"></label>
+      <label class="check all" id="glowBox"><input type="checkbox" id="glow">不透明度 99% 的點會發光</label>
+      <p class="all" id="said" role="status"></p>
+      <button class="all" id="undo" type="button">換回原本的</button>
+    </div>
+  </details>
+</div>
+<div id="fail" hidden><p>這個瀏覽器沒辦法用 WebGL 2 畫圖，請改用新版的 Chrome 或 Edge。</p></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const hash = (x, y, z) => { let n = (Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(z, 1440662683)) | 0; n = Math.imul(n ^ (n >>> 13), 1274126177); return ((n ^ (n >>> 16)) >>> 0) / 4294967296; };
+const pick = (list, r) => list[Math.max(0, Math.min(list.length - 1, Math.floor(r * list.length)))];
+
+/* ============ 1. 物件：給一格的位置（x 往右、y 往前、z 往上），回傳顏色；沒有東西就回傳空的 ============ */
+/* 顏色後面加 * 代表會發光、也不擋光（窗戶、燈） */
+const W = 124, D = 112, H = 58, TOP = 7; // 小島大小；TOP 是草地那一層
+const GRASS = ['#4c8a41', '#5a9c49', '#64a851'], SOIL = ['#6e4a32', '#7b5438', '#82593b'], WALL = ['#ead9b2', '#e4d0a4'], WOOD = '#6a4530';
+const ROOF = ['#b5473b', '#c5543f'], LEAF = ['#2f6b41', '#3b8049', '#4c9850', '#66b356'], STONE = ['#85858f', '#72727d', '#91919b'];
+const LOOP = { x: 68, y: 74, rx: 40, ry: 23 }; // 女孩走的小路
+
+function ground(x, y, z) {
+  const edge = ((x - W / 2 + .5) / (W / 2)) ** 6 + ((y - D / 2 + .5) / (D / 2)) ** 6;
+  if (edge > 1 - (TOP - z) * .055 - (z < 3 ? hash(x >> 2, y >> 2, 0) * .3 : 0)) return null;
+  const pond = ((x - 60) / 9) ** 2 + ((y - 86) / 5.5) ** 2;
+  if (pond < 1 && z === TOP) return null;
+  if (pond < 1 && z === TOP - 1) return pond > .72 ? '#8fd0dc' : pick(['#3f8fbd', '#4a9fca', '#4a9fca', '#63b4d8'], hash(x >> 2, y, 3));
+  if (z < TOP) return hash(x >> 1, y >> 1, z >> 1) > .93 ? pick(STONE, hash(x, y, z)) : pick(SOIL, hash(x >> 1, y >> 1, z));
+  const r = Math.hypot((x - LOOP.x) / LOOP.rx, (y - LOOP.y) / LOOP.ry), wide = Math.abs(r - 1) * 28 + hash(x >> 1, y >> 1, 4) * 1.2;
+  if (wide < 4 || Math.abs(x - 30.5) < 4 + hash(x, y >> 1, 4) && y > 40 && y < 68 && r > 1) return pick(['#d9bd84', '#ccac70', '#d2b57a'], hash(x, y, 1));
+  if (pond < 1.35) return '#7f9b62';
+  return pick(GRASS, hash(x >> 1, y >> 1, 0) * .7 + hash(x, y, 2) * .3);
+}
+function house(x, y, z) { // 46 × 36 × 46
+  const ex = x === 3 || x === 42, ey = y === 3 || y === 30, far = Math.abs(y - 16.5);
+  if (x >= 32 && x <= 36 && y >= 8 && y <= 12 && z >= 28 && z < 45) return z >= 43 ? '#5d5a66' : (z % 3 ? '#a0584a' : '#87483e');
+  if (y > 30 && z < 24) {
+    if (y <= 33 && x >= 17 && x <= 28 && z === 0) return pick(STONE, hash(x >> 1, y, 1));
+    const box = (x >= 6 && x <= 14) || (x >= 31 && x <= 39);                       // 窗下的花台
+    if (y === 31 && box && z === 6) return WOOD;
+    if (y === 31 && box && z === 7) return pick(['#4c9850', '#f28482', '#f4d35e', '#4c9850'], hash(x, 1, 1));
+  }
+  if (z < 24) {
+    if (x < 3 || x > 42 || y < 3 || y > 30) return null;
+    if (!ex && !ey) return z === 0 ? '#9a6b44' : null;
+    if (z < 3) return pick(STONE, hash(x >> 1, y >> 1, z));
+    if (ex && ey || z === 23) return WOOD;
+    if (y === 30 && x >= 18 && x <= 27 && z < 20) return x === 18 || x === 27 || z === 19 ? WOOD : x === 25 && z === 10 ? '#f2c14e' : (x % 3 ? '#8a5736' : '#7c4d30');
+    const win = (u, a) => u >= a && u <= a + 8 && z >= 8 && z <= 17 ? (u === a || u === a + 8 || z === 8 || z === 17 || u === a + 4 || z === 13 ? WOOD : '#8fd3ea*') : null;
+    return (y === 30 && (win(x, 6) || win(x, 31))) || (ex && win(y, 12)) || pick(WALL, hash(x >> 1, y >> 1, z >> 1));
+  }
+  const half = 18.5 - (z - 24) * .98;
+  if (half < 0 || far > half || x < 1 || x > 44) return null;
+  if (far > half - 2.6) return z % 4 === 0 ? '#8f3531' : pick(ROOF, hash(x >> 2, y > 16 ? 1 : 0, z >> 2));
+  return ex ? pick(WALL, hash(x, y >> 1, z >> 1)) : null;
+}
+const houseInside = (x, y, z) => x >= 3 && x <= 42 && (z < 24 ? y >= 3 && y <= 30 : Math.abs(y - 16.5) <= 18.5 - (z - 24) * .98);
+const BALLS = [[16, 16, 31, 10.5], [9, 18, 26, 7.5], [23, 14, 26, 7.5], [15, 24, 25, 7], [18, 8, 26, 6.5]];
+function tree(x, y, z) { // 33 × 33 × 43
+  const r = Math.hypot(x - 16, y - 16);
+  if (z < 22 && r < 2.6 + Math.max(0, 4 - z) * .7) return x + y & 1 ? '#6b4a31' : '#5c3e2a';
+  const n = hash(x >> 1, y >> 1, z >> 1);
+  return BALLS.some(([a, b, c, R]) => Math.hypot(x - a, y - b, z - c) < R + n * 1.8 - .9) ? pick(LEAF, (z - 18) / 25 * .75 + n * .3) : null;
+}
+function pine(x, y, z) { // 23 × 23 × 40
+  const r = Math.hypot(x - 11, y - 11);
+  if (z < 8) return r < 1.8 ? '#5c3e2a' : null;
+  const step = (z - 8) % 8, R = (1 - (z - 8) / 34) * 11 * (1 - step * .075) + hash(x >> 1, y >> 1, z) - .5;
+  return r < R ? pick(['#24584a', '#2b6853', '#347a5d', '#3f8c68'], step / 8 * .7 + hash(x >> 1, y >> 1, z >> 1) * .35) : null;
+}
+function bush(x, y, z) { // 13 × 11 × 9
+  const n = hash(x, y, z);
+  return Math.hypot((x - 6) / 6.3, (y - 5) / 5.3, (z - 2) / 6.5) + n * .12 < 1 ? (n > .94 ? '#f28482' : pick(LEAF, z / 9 * .8 + n * .25)) : null;
+}
+function lamp(x, y, z) { // 9 × 9 × 27
+  const a = Math.abs(x - 4), b = Math.abs(y - 4), m = Math.max(a, b);
+  if (z < 2) return m <= 2 ? '#4a4f63' : null;
+  if (z < 18) return m === 0 ? '#3a3f52' : null;
+  if (z === 18) return m <= 2 ? '#3a3f52*' : null;
+  if (z < 24) return a === 2 && b === 2 ? '#3a3f52*' : m <= 2 ? '#ffe9a8*' : null;
+  return m <= 3 - (z - 24) ? '#3a3f52' : null;
+}
+const barrel = (x, y, z) => Math.hypot(x - 4, y - 4) < (z > 2 && z < 9 ? 4.4 : 3.8) ? (z === 2 || z === 9 ? '#4a4f63' : z === 11 ? '#8f6540' : (x + y) % 3 ? '#8a5736' : '#7a4a2d') : null; // 9 × 9 × 12
+const crate = (x, y, z) => { const e = [x, y, z].filter(v => v === 0 || v === 9).length; return e > 1 ? WOOD : e === 1 && (x === z || y === z || x === y) ? '#8a5f3a' : '#b0834f'; }; // 10 × 10 × 10
+const rock = (x, y, z) => Math.hypot((x - 5) / 5.4, (y - 4) / 4.2, z / 5) + hash(x >> 1, y >> 1, z >> 1) * .2 < 1 ? pick(STONE, z / 5 * .6 + hash(x, y, z) * .4) : null; // 11 × 9 × 6
+function flowers(x, y, z) {
+  if (hash(x, y, 9) < .982 || Math.abs(Math.hypot((x - LOOP.x) / LOOP.rx, (y - LOOP.y) / LOOP.ry) - 1) < .22 || Math.abs(x - 30) < 8 || ((x - 60) / 12) ** 2 + ((y - 86) / 9) ** 2 < 1) return null;
+  return z ? pick(['#f4d35e', '#f28482', '#ffffff', '#c9a2e8'], hash(x, y, 5)) : '#3d7d3a';
+}
+const THINGS = [ // [函式, 放在哪裡 x、y, 寬、深、高]
+  [ground, 0, 0, W, D, TOP + 1], [flowers, 6, 8, 112, 98, 2], [house, 8, 8, 46, 36, 46], [tree, 65, 57, 33, 33, 43], [pine, 88, 10, 23, 23, 42], [pine, 64, 6, 23, 23, 40],
+  [bush, 57, 32, 13, 11, 9], [bush, 104, 88, 13, 11, 9], [lamp, 44, 68, 9, 9, 27], [barrel, 3, 34, 9, 9, 12], [crate, 5, 46, 10, 10, 10], [rock, 106, 40, 11, 9, 6], [rock, 14, 92, 11, 9, 6],
+];
+const LAMP_AT = [48.5, 72.5, TOP + 22], ROOM_AT = [31, 25, TOP + 35]; // 路燈和屋裡那盞燈的位置
+const NAMES = new Map([[house, '房子'], [tree, '樹'], [pine, '松樹'], [bush, '灌木'], [lamp, '路燈'], [barrel, '木桶'], [crate, '木箱'], [rock, '石頭'], [flowers, '花'], [ground, '地面']]);
+
+const GW = 18, GH = 27, FRAMES = 8; // 女孩：寬和深都是 18，高 27，走路 8 格
+const HAIR = '#2b2536', HAIR_L = '#3b3349', SKIN = '#f6cdb4', SKIN_D = '#e6b297';
+function girl(x, y, z, phase) {
+  const X = x - 8.5, Y = y - 8.5, s = Math.sin(phase * Math.PI * 2), c = Math.cos(phase * Math.PI * 2), up = Math.abs(c) > .7 ? 1 : 0;
+  for (const [side, q] of [[-2, 1], [2, -1]]) {                                     // 腿：往前擺的時候腳抬起來
+    const lift = Math.round(Math.max(0, c * q) * 2.2), k = (7 - z) / 7, mid = s * q * 3.6 * k - lift * .5 * k;
+    if (z >= lift && z <= 7 && Math.abs(X - side) < 1.1 && Y > mid - 1.3 && Y < mid + (z === lift ? 2.7 : 1.3)) return z === lift ? SKIN_D : SKIN;
+  }
+  const Z = z - up;
+  for (const [side, q] of [[-4, 1], [4, -1]]) {                                     // 手：和同一邊的腳反方向擺
+    const mid = -s * q * 3.2 * (14 - Z) / 6;
+    if (Z >= 8 && Z <= 14 && Math.abs(X - side) < .6 && Math.abs(Y - mid) < 1.1) return Z >= 12 ? '#f7f2e6' : Z === 9 ? '#ffffff' : SKIN;
+  }
+  if (Z >= 5 && Z <= 9) {
+    const r = 5.4 - (Z - 5) * .45;
+    if (Math.hypot(X / r, Y / (r * .86)) <= 1) return Z === 9 ? '#232b52' : Math.floor((Math.atan2(Y, X) / Math.PI + 1) * 7) % 2 ? '#2f3d7a' : '#43549c';
+  }
+  if (Z >= 10 && Z <= 14 && Math.hypot(X / 3.6, Y / 2.7) <= 1) return Y > 1 && Math.abs(X) < 1 && Z >= 11 ? '#2f3d7a' : Z === 14 ? '#e4dccb' : '#f7f2e6';
+  // 頭：圓的，頭髮到脖子，往下收
+  const ball = v => Math.hypot(X / 4.5, v / 4.3, (Z - 19.5) / 4.8 * (v > .6 && Z < 20 ? .45 : 1)),   // 臉比較平，才不會被瀏海遮暗
+    turn = Math.floor((Math.atan2(Y, X) / Math.PI + 1) * 9);
+  const lock = turn % 3 === 0 ? HAIR_L : HAIR, r = [3.9, 4.4, 4.7, 4.7, 4.7, 4.6][Z - 14];
+  if (Z >= 14 && Z < 20 && (Y < .6 || Math.abs(X) > 3.1 && Y < 2.1) && Math.hypot(X / r, Y / (r * .95)) <= 1 && !(Z === 14 && turn % 2)) return lock;
+  if (ball(Y) > 1) return null;
+  const face = Y > .6 && Z >= 15 && Math.abs(X) < 3.6 && (Z < 20 || Z === 20 && x % 3 === 0);
+  if (!face) return Z >= 21 && Z <= 22 && ball(Y) > .72 && turn % 5 !== 1 ? '#6a5d80' : Z >= 23 ? HAIR_L : lock;
+  if (ball(Y + 1) > 1) {
+    if (Math.abs(X) === 1.5 && (Z === 17 || Z === 18)) return '#2a1c20';
+    if (Math.abs(X) === 2.5 && Z === 16) return '#f09c8c';
+  }
+  return SKIN;
+}
+
+/* ============ 2. 把物件切成圖層，順便算好每一格的朝向和角落的暗度 ============ */
+function build(w, d, h, things) {
+  const size = w * d * h, color = new Uint8Array(size * 4), normal = new Uint8Array(size * 4), info = new Uint8Array(size * 2), full = new Uint8Array(size);
+  things.forEach(([f, ox, oy, fw, fd, fh, oz = 0, inside], id) => {
+    for (let z = 0; z < fh; z++) for (let y = 0; y < fd; y++) for (let x = 0; x < fw; x++) {
+      const X = x + ox, Y = y + oy, Z = z + oz; if (X < 0 || Y < 0 || Z < 0 || X >= w || Y >= d || Z >= h) continue;
+      const i = (Z * d + Y) * w + X, c = f(x, y, z);
+      if (inside && inside(x, y, z)) full[i] = 1; // 房子是空心的，算朝向時當成實心
+      if (!c) continue;
+      const glow = c.length > 7;
+      full[i] = 1; color.set([parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16), glow ? 128 : 255], i * 4);
+      info.set([id + 1, glow ? 0 : 255], i * 2);
+    }
+  });
+  const has = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < w && y < d && z < h && full[(z * d + y) * w + x];
+  for (let z = 0; z < h; z++) for (let y = 0; y < d; y++) for (let x = 0; x < w; x++) {
+    const i = (z * d + y) * w + x; if (!color[i * 4 + 3]) continue;
+    let nx = 0, ny = 0, nz = 0;
+    for (let c = -1; c <= 1; c++) for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) if (!has(x + a, y + b, z + c)) { nx += a; ny += b; nz += c; }
+    const l = Math.hypot(nx, ny, nz); if (l) { nx /= l; ny /= l; nz /= l; } else nz = 1;
+    let open = 0, all = 0;
+    if (l) for (let c = -2; c <= 2; c++) for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) if (a * nx + b * ny + c * nz > .6) { all++; if (!has(x + a, y + b, z + c)) open++; }
+    normal.set([nx * 127 + 128, ny * 127 + 128, nz * 127 + 128, all ? open / all * 255 : 255], i * 4);
+  }
+  return { w, d, h, color, normal, info };
+}
+const swapped = new Map(); // 被換掉的東西：原本的函式 → 讀進來的圖層
+function makeIsland() {
+  return build(W, D, H, THINGS.map(([f, x, y, w, d, h]) => {
+    const l = swapped.get(f), z = f === ground ? 0 : TOP + 1;
+    return l ? [(a, b, c) => at(l, a, b, c), x + Math.floor((w - l.w) / 2), y + Math.floor((d - l.d) / 2), l.w, l.d, l.h, z, cavity(l, 0)] : [f, x, y, w, d, h, z, f === house ? houseInside : null];
+  }));
+}
+function makeWalker() {
+  const l = swapped.get(girl) || { w: GW, d: GW, h: GH - 1 }, tall = l.h + 1; // 每格最上面留一層空的
+  const made = build(l.w, l.d, tall * FRAMES, Array.from({ length: FRAMES }, (_, k) => [l.cells ? (x, y, z) => at(l, x, y, z, k) : (x, y, z) => girl(x, y, z, k / FRAMES), 0, 0, l.w, l.d, l.h, k * tall, l.cells ? cavity(l, k) : null]));
+  return { ...made, tall };
+}
+
+/* ============ 2 之 2. 圖層和圖片互換 ============ */
+/* 一樣東西的圖層：寬 w、深 d、高 h，女孩有 8 格走路所以 frames 是 8；cells 從最底層開始排，寫法和上面的函式回傳的顏色相同 */
+const at = (l, x, y, z, k = 0) => l.cells[(((k * l.h + z) * l.d) + y) * l.w + x];
+function pack(get, w, d, h, frames, most) { // 去掉上面的空層和四周一樣寬的空邊，中心點不變；整個是空的就回傳空的，超過 most 就只回傳大小
+  let top = 0, rim = Infinity;
+  for (let k = 0; k < frames; k++) for (let z = 0; z < h; z++) for (let y = 0; y < d; y++) for (let x = 0; x < w; x++) if (get(x, y, z, k)) { top = Math.max(top, z + 1); rim = Math.min(rim, x, y, w - 1 - x, d - 1 - y); }
+  if (!top) return null;
+  const l = { w: w - rim * 2, d: d - rim * 2, h: top, frames, cells: [] };
+  if (most && (l.w > most[0] || l.d > most[1] || l.h > most[2])) return { ...l, cells: null };
+  for (let k = 0; k < frames; k++) for (let z = 0; z < top; z++) for (let y = 0; y < l.d; y++) for (let x = 0; x < l.w; x++) l.cells.push(get(x + rim, y + rim, z, k) || null);
+  return l;
+}
+function original(kind) {
+  if (kind === girl) return pack((x, y, z, k) => girl(x, y, z, k / FRAMES), GW, GW, GH - 1, FRAMES);
+  const [f, , , w, d, h] = THINGS.find(t => t[0] === kind);
+  return pack(f, w, d, h, 1);
+}
+function cavity(l, k) { // 房子這種空心的東西：前後左右和上面都碰得到自己的空格，算在裡面。只有小縫隙的不算空心
+  const { w, d, h } = l, inside = new Uint8Array(w * d * h), wall = (x, y, z) => !!at(l, x, y, z, k), i = (x, y, z) => (z * d + y) * w + x;
+  const sweep = (n, spot) => { let seen = false; for (let v = 0; v < n; v++) { const p = spot(v); if (wall(...p)) seen = true; else if (seen) inside[i(...p)]++; } };
+  for (let z = 0; z < h; z++) {
+    for (let y = 0; y < d; y++) { sweep(w, v => [v, y, z]); sweep(w, v => [w - 1 - v, y, z]); }
+    for (let x = 0; x < w; x++) { sweep(d, v => [x, v, z]); sweep(d, v => [x, d - 1 - v, z]); }
+  }
+  for (let y = 0; y < d; y++) for (let x = 0; x < w; x++) sweep(h, v => [x, y, h - 1 - v]);
+  let solid = 0, hollow = 0;
+  for (let z = 0; z < h; z++) for (let y = 0; y < d; y++) for (let x = 0; x < w; x++) if (wall(x, y, z)) solid++; else if (inside[i(x, y, z)] === 5) hollow++;
+  return hollow > solid * .1 ? (x, y, z) => inside[i(x, y, z)] === 5 : null;
+}
+const GLOW = 254; // 會發光的點，不透明度存成 254（滿的是 255），看起來一樣，讀回來分得出來
+function sheet(l) { // 排成一張圖：從左到右、由上往下，第一格是最底層；每格四邊留 1 點透明，格子才分得開
+  const w = l.w + 2, d = l.d + 2, n = l.h * l.frames, cols = l.frames > 1 ? l.h : Math.max(1, Math.min(n, Math.round(Math.sqrt(n * d / w)))), rows = Math.ceil(n / cols);
+  const width = cols * w, height = rows * d, data = new Uint8Array(width * height * 4);
+  l.cells.forEach((c, i) => {
+    if (!c) return;
+    const x = i % l.w, y = Math.floor(i / l.w) % l.d, z = Math.floor(i / (l.w * l.d));
+    data.set([parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16), c.length > 7 ? GLOW : 255], ((Math.floor(z / cols) * d + 1 + y) * width + z % cols * w + 1 + x) * 4);
+  });
+  return { width, height, data, cols, rows };
+}
+function unsheet(img, cols, rows, frames, glow, most) {
+  const w = img.width / cols, d = img.height / rows, h = cols * rows / frames;
+  return pack((x, y, z, k) => {
+    const n = k * h + z, i = ((Math.floor(n / cols) * d + y) * img.width + n % cols * w + x) * 4, a = img.data[i + 3];
+    return a < 128 ? null : '#' + ((1 << 24) + (img.data[i] << 16) + (img.data[i + 1] << 8) + img.data[i + 2]).toString(16).slice(1) + (glow && a >= 250 && a < 255 ? '*' : '');
+  }, w, d, h, frames, most);
+}
+async function png({ width, height, data }) { // 自己寫 PNG：經過畫布的話，不透明度 254 的點，色值 127 會變成 128（2026-12-23 在 Chrome 量過）
+  const raw = new Uint8Array((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) raw.set(data.subarray(y * width * 4, (y + 1) * width * 4), y * (width * 4 + 1) + 1);
+  const body = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+  const part = (type, bytes) => {
+    const out = new Uint8Array(bytes.length + 12), v = new DataView(out.buffer); let crc = -1;
+    v.setUint32(0, bytes.length); out.set([...type].map(c => c.charCodeAt(0)), 4); out.set(bytes, 8);
+    for (let i = 4; i < bytes.length + 8; i++) { crc ^= out[i]; for (let k = 0; k < 8; k++) crc = crc >>> 1 ^ (crc & 1 ? 0xedb88320 : 0); }
+    v.setUint32(bytes.length + 8, ~crc >>> 0); return out;
+  };
+  const head = new Uint8Array(13), v = new DataView(head.buffer); v.setUint32(0, width); v.setUint32(4, height); head.set([8, 6], 8);
+  return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), part('IHDR', head), part('IDAT', body), part('IEND', new Uint8Array(0))], { type: 'image/png' });
+}
+let island = makeIsland(), walker = makeWalker();
+
+/* ============ 3. 顯示卡程式 ============ */
+const HEAD = '#version 300 es\nprecision highp float; precision highp int; precision highp sampler2DArray;\n';
+const CAMERA = `
+uniform vec4 cam;      // 左右轉的 cos、sin，上下仰角的 sin、cos
+uniform vec3 target;   // 鏡頭看的點
+uniform float zoom, gap;
+uniform vec2 res;
+float rise(float z) { return z + floor((z - 1.0) / 6.0) * gap * 9.0; }   // 拉開時每 6 層分成一段
+vec3 project(vec2 p, float z) {                                          // 螢幕 x、螢幕 y、離鏡頭多近
+  vec2 q = p - target.xy; float x = cam.x * q.x - cam.y * q.y, y = cam.y * q.x + cam.x * q.y;
+  return vec3(x * zoom, (y * cam.z - (z - target.z) * cam.w) * zoom, y * cam.w + z * cam.z);
+}`;
+const LAYER_VERT = HEAD + CAMERA + `
+uniform vec2 dim, place; uniform mat2 facing; uniform int first, repeat; uniform float base;
+out vec2 at; flat out int layer;
+void main() {
+  layer = gl_InstanceID / repeat;
+  at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * dim;
+  float z = base + float(layer);
+  vec3 s = project(place + facing * (at - dim * 0.5), rise(z) + float(gl_InstanceID % repeat) / float(repeat));
+  layer += first;
+  gl_Position = vec4(s.x * 2.0 / res.x, -s.y * 2.0 / res.y, -s.z / 500.0, 1);
+}`;
+const LAYER_FRAG = HEAD + `
+uniform sampler2DArray colors, normals, infos;
+uniform vec2 dim, place; uniform mat2 facing; uniform int first; uniform float base, person, shift;
+in vec2 at; flat in int layer;
+layout(location = 0) out vec4 outColor; layout(location = 1) out vec4 outNormal; layout(location = 2) out vec4 outPlace;
+void main() {
+  ivec3 v = ivec3(clamp(floor(at), vec2(0), dim - 1.0), layer);
+  vec4 c = texelFetch(colors, v, 0); if (c.a < 0.1) discard;
+  vec4 n = texelFetch(normals, v, 0); vec3 d = n.xyz * 2.0 - 1.0; d.xy = facing * d.xy;
+  vec2 p = place + facing * (vec2(v.xy) + 0.5 - dim * 0.5);
+  outColor = c; outNormal = vec4(d * 0.5 + 0.5, n.a);
+  p.x -= shift;
+  outPlace = vec4(p * 2.0, (base + float(layer - first) + 0.5) * 2.0, person > 0.0 ? 200.0 : texelFetch(infos, v, 0).r * 255.0) / 255.0;
+}`;
+const LIGHT_VERT = HEAD + 'void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }';
+const LIGHT_FRAG = HEAD + CAMERA + `
+uniform sampler2D gColor, gNormal, gPlace;
+uniform sampler2DArray infos, people;
+uniform float night; uniform vec3 sun, hand, lampAt, roomAt, girlAt, body; uniform mat2 facing; uniform int first; uniform float shift;
+out vec4 result;
+const vec3 SIZE = vec3(${W}, ${D}, ${H});
+float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float dither(ivec2 p) {
+  const int m[16] = int[](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+  return (float(m[(p.y & 3) * 4 + (p.x & 3)]) + 0.5) / 16.0;
+}
+vec3 spot(vec4 w) { return vec3(w.a > 199.5 ? w.x * 0.5 + shift : w.x * 0.5, w.yz * 0.5); }   // 存起來的位置換回小島上的位置
+bool blocked(vec3 p) {
+  if (all(greaterThanEqual(p, vec3(0))) && all(lessThan(p, SIZE)) && texelFetch(infos, ivec3(p), 0).g > 0.5) return true;
+  vec3 q = vec3((p.xy - girlAt.xy) * facing + body.xy * 0.5, p.z - girlAt.z);
+  return all(greaterThanEqual(q, vec3(0))) && all(lessThan(q, body)) && texelFetch(people, ivec3(q) + ivec3(0, 0, first), 0).a > 0.9;   // 會發光的點存成 0.5，不擋光
+}
+float reach(vec3 p, vec3 dir, float far) {        // 從這一格往燈走，一路沒撞到東西就照得到
+  for (int i = 0; i < 90; i++) {
+    float t = 1.2 + float(i); vec3 q = p + dir * t;
+    if (t > far || q.z > SIZE.z) return 1.0;
+    if (blocked(q)) return 0.0;
+  }
+  return 1.0;
+}
+float steps(float v, float d) { return floor(v * 6.0 + 0.2 + d * 0.6) / 6.0; }   // 亮度分成幾階，才像像素圖
+float bulb(vec3 p, vec3 n, vec3 at, float size, float d) {
+  vec3 to = at - p; float far = length(to); to /= far;
+  float v = max(dot(n, to) * 0.8 + 0.2, 0.0) * smoothstep(size, size * 0.15, far);
+  if (v < 0.02) return 0.0;
+  return steps(v, d) * reach(p + n, to, far - 1.5);
+}
+float halo(vec3 at, vec2 pix, float size, float d) {
+  vec3 s = project(at.xy, rise(at.z)); float v = max(0.0, 1.0 - length(pix - s.xy) / (size * zoom));
+  return floor(v * v * 5.0 + d) / 5.0;
+}
+void main() {
+  ivec2 px = ivec2(gl_FragCoord.xy); vec4 where = texelFetch(gPlace, px, 0) * 255.0;
+  vec2 pix = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y) - res * 0.5;
+  float d = dither(px); vec3 c;
+  if (where.a < 0.5) {                                                            // 天空
+    float h = floor((gl_FragCoord.y / res.y) * 9.0 + d) / 9.0;
+    c = mix(mix(vec3(0.72, 0.87, 0.88), vec3(0.42, 0.68, 0.84), h), mix(vec3(0.14, 0.17, 0.32), vec3(0.06, 0.07, 0.17), h), night);
+    if (night > 0.5 && hash(vec2(px)) > 0.9975) c += 0.5 * hash(vec2(px.yx));
+  } else {
+    vec4 base = texelFetch(gColor, px, 0), g = texelFetch(gNormal, px, 0);
+    vec3 p = spot(where), n = normalize(g.xyz * 2.0 - 1.0);
+    bool glow = base.a < 0.9;
+    float dark = mix(0.62, 1.0, g.a);
+    if (night > 0.5) {
+      vec3 l = vec3(0.24, 0.29, 0.50) * (0.8 + 0.3 * n.z) * dark;
+      l += vec3(1.25, 0.86, 0.44) * bulb(p, n, lampAt, 46.0, d);
+      l += vec3(1.15, 0.80, 0.42) * bulb(p, n, roomAt, 90.0, d);
+      l += vec3(1.10, 0.95, 0.72) * bulb(p, n, hand, 52.0, d);
+      c = base.rgb * l;
+      if (glow) c = base.r > 0.5 ? vec3(1.0, 0.86, 0.52) : base.rgb;
+    } else {
+      float v = max(dot(n, sun), 0.0); if (v > 0.02) v = (0.45 + 0.55 * steps(v, d)) * reach(p + n, sun, 200.0);
+      c = base.rgb * (vec3(0.54, 0.57, 0.70) * (0.86 + 0.14 * n.z) * dark + vec3(0.62, 0.56, 0.40) * v);
+    }
+    // 物件邊緣描深色
+    float near = project(p.xy, rise(p.z)).z, edge = 1.0;
+    for (int k = 0; k < 4; k++) {
+      ivec2 o = k == 0 ? ivec2(1, 0) : k == 1 ? ivec2(-1, 0) : k == 2 ? ivec2(0, 1) : ivec2(0, -1);
+      vec4 w = texelFetch(gPlace, clamp(px + o, ivec2(0), ivec2(res) - 1), 0) * 255.0;
+      if (w.a < 0.5) { edge = min(edge, 0.55); continue; }
+      vec3 s = spot(w); float behind = near - project(s.xy, rise(s.z)).z;
+      if (abs(w.a - where.a) > 0.5 && behind > 1.6) edge = min(edge, 0.55);
+      else if (behind > 7.0) edge = min(edge, 0.75);
+    }
+    if (!glow && abs(where.a - 2.0) > 0.5) c *= edge;   // 2 號是花，太小，描邊會變成黑點
+  }
+  if (night > 0.5) {
+    c += vec3(0.55, 0.36, 0.14) * halo(lampAt, pix, 15.0, d) + vec3(0.5, 0.42, 0.26) * halo(hand, pix, 9.0, d);
+    vec3 s = project(hand.xy, rise(hand.z)); if (length(pix - s.xy) < 1.3 * max(zoom * 0.5, 1.0)) c = vec3(1.0, 0.97, 0.8);
+  }
+  result = vec4(c, 1);
+}`;
+
+/* ============ 4. 畫面 ============ */
+const canvas = $('view');
+let gl, layerProg, lightProg, tex, target, dirty = true;
+const cam = { turn: .62, tilt: .66, x: W / 2, y: D / 2, z: 18, zoom: 2, follow: 0 };
+const mouse = { x: 0, y: 0, front: 0 };             // 滑鼠離畫面正中間多遠（以像素圖的點計算）；front 是燈往前移多少
+const she = { u: 5.6, step: 0, x: 0, y: 0, tx: 1, ty: 0 };
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(p));
+  const at = {};
+  for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) { const u = gl.getActiveUniform(p, i).name; at[u] = gl.getUniformLocation(p, u); }
+  return { p, at };
+}
+function stack(w, d, n, data, two) { // 一疊圖層放進顯示卡
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, t); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, two ? gl.RG8 : gl.RGBA8, w, d, n);
+  gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, w, d, n, two ? gl.RG : gl.RGBA, gl.UNSIGNED_BYTE, data);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  return t;
+}
+function init() {
+  gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false });
+  if (!gl) { $('fail').hidden = false; $('panel').hidden = true; return false; }
+  layerProg = program(LAYER_VERT, LAYER_FRAG); lightProg = program(LIGHT_VERT, LIGHT_FRAG);
+  upload(); target = null; return true;
+}
+function upload() {
+  for (const t of Object.values(tex || {})) gl.deleteTexture(t);
+  tex = {
+    color: stack(W, D, H, island.color), normal: stack(W, D, H, island.normal), info: stack(W, D, H, island.info, true),
+    girl: stack(walker.w, walker.d, walker.h, walker.color), girlNormal: stack(walker.w, walker.d, walker.h, walker.normal),
+  };
+}
+function resize() {
+  const dpr = devicePixelRatio || 1, w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+  const big = Math.max(1, Math.round(Math.min(w, h) / 310)); // 一個像素點放大成幾倍
+  canvas.width = Math.ceil(w / big); canvas.height = Math.ceil(h / big);
+  canvas.style.width = canvas.width * big / dpr + 'px'; canvas.style.height = canvas.height * big / dpr + 'px';
+  view.big = big / dpr; target = null; dirty = true;
+}
+const view = { big: 1 };
+function makeTarget() {
+  const w = canvas.width, h = canvas.height; target = { fb: gl.createFramebuffer(), list: [] };
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
+  for (let i = 0; i < 3; i++) {
+    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0); target.list.push(t);
+  }
+  const r = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, r); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, r);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
+}
+let used = null;
+const old = [];
+function draw() {
+  if (!target) { if (used) { used.list.forEach(t => gl.deleteTexture(t)); gl.deleteFramebuffer(used.fb); } makeTarget(); used = target; }
+  const w = canvas.width, h = canvas.height, g = +$('gap').value, c = Math.cos(cam.turn), s = Math.sin(cam.turn), st = Math.sin(cam.tilt), ct = Math.cos(cam.tilt);
+  const wide = Math.min(w / 156, (h - view.low) / 138), zoom = (wide + (Math.max(wide * 2.4, 4) - wide) * cam.follow) * (1 - g * .4);
+  const look = [cam.x, cam.y, cam.z + g * 30 - view.low / 2 / (zoom * ct)];
+  const face = [she.ty, -she.tx, she.tx, she.ty], first = (Math.floor(she.step * FRAMES) % FRAMES) * walker.tall, repeat = Math.max(1, Math.ceil(zoom * ct));
+  const shift = Math.max(0, Math.ceil(she.x + Math.hypot(walker.w, walker.d) / 2 - 127)); // 位置存成 8 位元，最多到 127.5；大的角色走到島的右邊時先往左移再存，原本的女孩用不到
+  const camera = at => { gl.uniform4f(at.cam, c, s, st, ct); gl.uniform3fv(at.target, look); gl.uniform1f(at.zoom, zoom); gl.uniform1f(at.gap, g); gl.uniform2f(at.res, w, h); };
+  const bind = (unit, kind, t, loc) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(kind, t); gl.uniform1i(loc, unit); };
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb); gl.viewport(0, 0, w, h);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
+  let { p, at } = layerProg; gl.useProgram(p); camera(at); gl.uniform1i(at.repeat, repeat);
+  const pile = (color, normal, dim, place, facing, base, start, count, person) => {
+    bind(0, gl.TEXTURE_2D_ARRAY, color, at.colors); bind(1, gl.TEXTURE_2D_ARRAY, normal, at.normals); bind(2, gl.TEXTURE_2D_ARRAY, tex.info, at.infos);
+    gl.uniform2fv(at.dim, dim); gl.uniform2fv(at.place, place); gl.uniformMatrix2fv(at.facing, false, facing);
+    gl.uniform1f(at.base, base); gl.uniform1i(at.first, start); gl.uniform1f(at.person, person); gl.uniform1f(at.shift, person ? shift : 0);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count * repeat);
+  };
+  pile(tex.girl, tex.girlNormal, [walker.w, walker.d], [she.x, she.y], face, TOP + 1, first, walker.tall, 1);
+  pile(tex.color, tex.normal, [W, D], [W / 2, D / 2], [1, 0, 0, 1], 0, 0, H, 0);
+
+  // 滑鼠指的地方換算成小島上的位置，燈就浮在那裡
+  const hz = TOP + 13, hx = mouse.x / zoom, hy = (mouse.y / zoom + (hz + (g ? Math.floor((hz - 1) / 6) * g * 9 : 0) - look[2]) * ct) / st;
+  const hand = [look[0] + c * hx + s * hy, look[1] - s * hx + c * hy, hz], toEye = [s * ct, c * ct, st];
+  let front = 0; // 指到房子、樹或女孩時，燈往鏡頭的方向移到它前面，不會跑進去
+  if (!g) for (let k = 90; k > 0 && !front; k--) if (solidAt(hand[0] + toEye[0] * k, hand[1] + toEye[1] * k, hz + toEye[2] * k)) front = k + 7;
+  mouse.front += (front - mouse.front) * .25; if (Math.abs(front - mouse.front) > .2) dirty = true;
+  toEye.forEach((v, i) => { hand[i] += v * mouse.front; });
+  const sunTurn = $('sun').value * Math.PI / 180;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.disable(gl.DEPTH_TEST);
+  ({ p, at } = lightProg); gl.useProgram(p); camera(at);
+  bind(0, gl.TEXTURE_2D, target.list[0], at.gColor); bind(1, gl.TEXTURE_2D, target.list[1], at.gNormal); bind(2, gl.TEXTURE_2D, target.list[2], at.gPlace);
+  bind(3, gl.TEXTURE_2D_ARRAY, tex.info, at.infos); bind(4, gl.TEXTURE_2D_ARRAY, tex.girl, at.people);
+  gl.uniform1f(at.night, night ? 1 : 0); gl.uniform3f(at.sun, Math.sin(sunTurn) * .72, -Math.cos(sunTurn) * .72, .694);
+  gl.uniform3fv(at.hand, hand); gl.uniform3fv(at.lampAt, lampAt); gl.uniform3fv(at.roomAt, roomAt);
+  gl.uniform3f(at.girlAt, she.x, she.y, TOP + 1); gl.uniform3f(at.body, walker.w, walker.d, walker.tall); gl.uniform1f(at.shift, shift); gl.uniformMatrix2fv(at.facing, false, face); gl.uniform1i(at.first, first);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ============ 5. 動作與操作 ============ */
+function solidAt(x, y, z) {
+  const f = Math.floor, i = (f(z) * D + f(y)) * W + f(x);
+  if (x >= 0 && y >= 0 && z >= 0 && x < W && y < D && z < H && island.color[i * 4 + 3]) return true;
+  const dx = x - she.x, dy = y - she.y, u = f(she.ty * dx - she.tx * dy + walker.w / 2), v = f(she.tx * dx + she.ty * dy + walker.d / 2), w = f(z) - TOP - 1;
+  return u >= 0 && v >= 0 && w >= 0 && u < walker.w && v < walker.d && w < walker.tall && walker.color[(((Math.floor(she.step * FRAMES) % FRAMES) * walker.tall + w) * walker.d + v) * walker.w * 4 + u * 4 + 3] > 0;
+}
+let night = false;
+function setNight(on) {
+  night = on; $('day').setAttribute('aria-pressed', !on); $('night').setAttribute('aria-pressed', on);
+  $('sunBox').hidden = on; $('tip').textContent = on ? '移動滑鼠就是移動燈，按住拖曳可以轉鏡頭。' : '按住拖曳可以轉鏡頭。';
+  dirty = true;
+}
+function advance(sec) {
+  const sx = -Math.sin(she.u) * LOOP.rx, sy = Math.cos(she.u) * LOOP.ry, len = Math.hypot(sx, sy);
+  she.u += 12 * sec / len; she.step = (she.step + 12 * sec / 14) % 1; // 一輪兩步剛好走 14 格，腳才不會滑
+  she.x = LOOP.x + Math.cos(she.u) * LOOP.rx; she.y = LOOP.y + Math.sin(she.u) * LOOP.ry; she.tx = sx / len; she.ty = sy / len;
+}
+advance(0);
+let last = 0;
+function tick(t) {
+  requestAnimationFrame(tick);
+  const sec = Math.min((t - last) / 1000, .1); last = t;
+  if (gl.isContextLost()) return;
+  if ($('walk').checked) { advance(sec); dirty = true; }
+  if ($('spin').checked) { cam.turn += sec * .35; dirty = true; }
+  const want = $('follow').checked ? 1 : 0, k = 1 - Math.exp(-sec * 5);
+  if (Math.abs(cam.follow - want) > .002) { cam.follow += (want - cam.follow) * k; dirty = true; } else cam.follow = want;
+  cam.x = W / 2 + (she.x - W / 2) * cam.follow; cam.y = D / 2 + (she.y - D / 2) * cam.follow;
+  if (dirty) { dirty = false; draw(); }
+}
+let drag = null;
+canvas.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY, turn: cam.turn, tilt: cam.tilt }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  mouse.x = e.clientX / view.big - canvas.width / 2; mouse.y = e.clientY / view.big - canvas.height / 2;
+  if (drag) { cam.turn = drag.turn - (e.clientX - drag.x) * .008; cam.tilt = Math.max(.42, Math.min(1.2, drag.tilt + (e.clientY - drag.y) * .005)); $('spin').checked = false; }
+  dirty = true;
+});
+for (const n of ['pointerup', 'pointercancel']) canvas.addEventListener(n, () => { drag = null; });
+canvas.addEventListener('keydown', e => {
+  const d = { ArrowLeft: .1, ArrowRight: -.1 }[e.key]; if (!d) return;
+  e.preventDefault(); cam.turn += d; dirty = true;
+});
+canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+canvas.addEventListener('webglcontextrestored', () => { used = tex = null; init(); dirty = true; });
+$('day').onclick = () => setNight(false); $('night').onclick = () => setNight(true);
+for (const id of ['sun', 'gap', 'follow']) $(id).oninput = () => { dirty = true; };
+addEventListener('resize', layout);
+function fit() { view.low = innerWidth <= 640 ? ($('panel').offsetHeight + 8) / view.big : 0; dirty = true; }
+function layout() { resize(); fit(); mouse.x = canvas.width * .12; mouse.y = canvas.height * .1; }
+
+/* ============ 6. 存成圖片、讀入圖片 ============ */
+const kinds = [girl, ...NAMES.keys()];
+NAMES.set(girl, '女孩');
+$('kind').append(...kinds.map((k, i) => new Option(NAMES.get(k), i)));
+$('kind').value = kinds.indexOf(house);
+const chosen = () => kinds[$('kind').value], loaded = new Map(); // 讀進來的圖和它的切法，一樣東西記一張
+let lampAt = LAMP_AT, roomAt = ROOM_AT;
+function say(text, bad) { $('said').textContent = text; $('said').className = bad ? 'all bad' : 'all'; fit(); }
+function controls() { // 沒有讀圖時只留兩個按鈕
+  const s = loaded.get(chosen());
+  for (const e of document.querySelectorAll('.cut')) e.hidden = !s;
+  $('glowBox').hidden = !s || !s.faint; $('undo').hidden = !s;
+  if (s) { $('cols').value = s.cols || ''; $('rows').value = s.rows || ''; $('glow').checked = s.glow; }
+  fit();
+}
+function rebuild(kind) {
+  if (kind === girl) walker = makeWalker(); else island = makeIsland();
+  // 換掉路燈後，光從新圖會發光的地方照出來；路燈或房子的新圖沒有會發光的點，就不照
+  const dark = [0, 0, -9999], lit = k => swapped.get(k).cells.some(c => c && c.length > 7);
+  roomAt = !swapped.has(house) || lit(house) ? ROOM_AT : dark; lampAt = LAMP_AT;
+  if (swapped.has(lamp)) {
+    const l = swapped.get(lamp), [, ox, oy, w, d] = THINGS.find(t => t[0] === lamp); let n = 0, x = 0, y = 0, z = 0;
+    l.cells.forEach((c, i) => { if (c && c.length > 7) { n++; x += i % l.w; y += Math.floor(i / l.w) % l.d; z += Math.floor(i / (l.w * l.d)); } });
+    lampAt = n ? [ox + Math.floor((w - l.w) / 2) + x / n + .5, oy + Math.floor((d - l.d) / 2) + y / n + .5, TOP + 1 + z / n + .5] : dark;
+  }
+  upload(); dirty = true;
+}
+async function save() {
+  const kind = chosen(), s = sheet(swapped.get(kind) || original(kind)), name = `${NAMES.get(kind)}-${s.cols}欄${s.rows}列.png`, a = document.createElement('a');
+  a.href = URL.createObjectURL(await png(s)); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  say(`已存成「${name}」。${kind === girl ? '一列是走路的一格，每列第一格是最底層。' : '第一格是最底層，從左到右、由上往下排。'}`);
+}
+const AGAIN = '顯示卡正在重新啟動，請等一下再試一次。';
+async function pixels(file) { // 從顯示卡讀回來，不經過畫布，每一點的顏色才會和檔案裡完全一樣
+  let b; try { b = await createImageBitmap(file, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }); } catch { throw new Error(`「${file.name}」讀不出來，請換成 PNG 或 WebP 圖片。`); }
+  if (gl.isContextLost()) throw new Error(AGAIN);
+  const { width, height } = b, most = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  if (width > most || height > most || width * height > 16.8e6) throw new Error(`這張圖有 ${width} × ${height} 點，太大了，請先縮小。`);
+  const data = new Uint8Array(width * height * 4), t = gl.createTexture(), fb = gl.createFramebuffer();
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, b);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.deleteFramebuffer(fb); gl.deleteTexture(t); b.close(); dirty = true;
+  if (gl.isContextLost()) throw new Error(AGAIN);
+  return { width, height, data };
+}
+function cutOf(img, name, kind) { // 先看檔名，再看是不是和原本存出去的一樣大，最後當成一排正方形；都不是就請人填
+  const { width: w, height: h } = img, m = name.match(/(\d+)欄(\d+)列/), own = sheet(original(kind));
+  if (m && +m[1] && +m[2] && w % m[1] === 0 && h % m[2] === 0) return [+m[1], +m[2]];
+  if (w === own.width && h === own.height) return [own.cols, own.rows];
+  if (kind !== girl && w > h && w % h === 0) return [w / h, 1];
+  if (kind !== girl && h > w && h % w === 0) return [1, h / w];
+  return null;
+}
+function apply(kind) { // 照目前的欄數、列數切開，換進場景；切不開就說明原因，場景不動
+  const { img, cols, rows, glow } = loaded.get(kind), frames = kind === girl ? FRAMES : 1, w = img.width / cols, d = img.height / rows;
+  if (gl.isContextLost()) return say(AGAIN, true);
+  if (!cols || !rows) return say(`看不出這張圖（${img.width} × ${img.height} 點）分成幾欄幾列，請把欄和列都填上。`, true);
+  if (![cols, rows, w, d].every(v => Number.isInteger(v) && v > 0)) return say(`這張圖是 ${img.width} × ${img.height} 點，沒辦法剛好分成 ${cols} 欄 ${rows} 列，請改欄數和列數。`, true);
+  if (cols * rows % frames) return say(`女孩走路有 ${FRAMES} 格，欄數乘列數要是 ${FRAMES} 的倍數。`, true);
+  const most = kind === girl ? [40, 40, Math.min(H - TOP - 1, Math.floor(gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) / FRAMES) - 1)] : [W, D, 255], l = unsheet(img, cols, rows, frames, glow, most);
+  if (!l) return say('這張圖切開後每一格都是空的。', true);
+  if (!l.cells) return say(`這樣切是 ${l.h} 層，每層 ${l.w} × ${l.d} 點，放不下。${NAMES.get(kind)}每層最多 ${most[0]} × ${most[1]} 點，最多 ${most[2]} 層。請檢查欄數和列數，或先把圖縮小。`, true);
+  swapped.set(kind, l); rebuild(kind);
+  let out = 0, lights = 0;
+  for (const c of l.cells) if (c && c.length > 7) lights++;
+  if (kind !== girl) for (const [f, x, y, a, b] of THINGS) if (f === kind) l.cells.forEach((c, i) => {
+    const X = i % l.w + x + Math.floor((a - l.w) / 2), Y = Math.floor(i / l.w) % l.d + y + Math.floor((b - l.d) / 2), Z = Math.floor(i / (l.w * l.d)) + (kind === ground ? 0 : TOP + 1);
+    if (c && (X < 0 || Y < 0 || X >= W || Y >= D || Z >= H)) out++;
+  });
+  const full = l.cells.every(Boolean) && w === l.w && d === l.d;
+  say(`${NAMES.get(kind)}換好了：${l.h} 層，每層 ${l.w} × ${l.d} 點${lights ? `，其中 ${lights} 點會發光` : ''}。${out ? `有 ${out} 點超出小島的範圍，看不到。` : ''}${full ? '這張圖沒有透明的地方，所以疊成一整塊。如果不是你要的，請先去背。' : ''}`, out || full);
+}
+async function read(file) {
+  const kind = chosen();
+  try {
+    const img = await pixels(file), cut = cutOf(img, file.name, kind); let faint = 0, soft = 0;
+    for (let i = 3; i < img.data.length; i += 4) { const a = img.data[i]; if (a >= 250 && a < 255) faint++; else if (a && a < 250) soft++; }
+    loaded.set(kind, { img, cols: cut ? cut[0] : 0, rows: cut ? cut[1] : 0, faint, glow: !soft }); // 邊緣有半透明的圖多半是去背或縮放來的，99% 只是碰巧，先不當成發光
+    controls();
+    apply(kind);
+  } catch (e) { say(e.message, true); }
+}
+$('save').onclick = save;
+$('load').onclick = () => $('file').click();
+$('file').onchange = () => { const f = $('file').files[0]; $('file').value = ''; if (f) read(f); };
+for (const id of ['cols', 'rows', 'glow']) $(id).onchange = () => { const s = loaded.get(chosen()); s.cols = +$('cols').value; s.rows = +$('rows').value; s.glow = $('glow').checked; apply(chosen()); };
+$('undo').onclick = () => { const k = chosen(); loaded.delete(k); if (swapped.delete(k)) rebuild(k); controls(); say(NAMES.get(k) + '換回原本的了。'); };
+const HINT = '先存成圖片，用繪圖軟體改好，再讀入。';
+$('kind').onchange = () => { controls(); say(HINT); };
+$('swapBox').ontoggle = fit;
+controls(); say(HINT);
+setNight(false);
+if (init()) { layout(); requestAnimationFrame(t => { last = t; tick(t); }); }
+</script>
+</body>
+</html>
