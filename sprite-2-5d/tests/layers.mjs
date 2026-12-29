@@ -186,6 +186,33 @@ try {
   await js(`const x=gl.getExtension('WEBGL_lose_context');x.loseContext();await new Promise(r=>setTimeout(r,300));x.restoreContext();await new Promise(r=>setTimeout(r,500))`);
   await shot('restored.png'); result.restored = same('c-night.png', 'restored.png'); must(!result.restored, '顯示卡重置後畫面不同', result.restored);
 
+  /* 滾輪：往滑鼠指的地方放大、那一點留在原位；有上下限；縮回去回到正中間；在面板上滾不會動到畫面 */
+  const wheel = async (x, y, deltaY, more = {}) => { await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY, ...more }); await sleep(120); };
+  const under = (x, y) => js(`const z=view.zoom,c=Math.cos(cam.turn),s=Math.sin(cam.turn),a=(${x}/view.big-canvas.width/2)/z,b=(${y}/view.big-canvas.height/2+view.low/2)/z/Math.sin(cam.tilt);return [cam.x+c*a+s*b,cam.y-s*a+c*b,cam.zoom]`);
+  const zoomed = result.wheel = {};
+  for (const [name, w, h, x, y] of [['wide', 1440, 900, 800, 330], ['phone', 390, 844, 215, 60]]) {
+    await size(w, h); await js(`setNight(false);$('spin').checked=$('follow').checked=$('walk').checked=false;cam.zoom=1;cam.panX=cam.panY=0;dirty=true`); await sleep(300);
+    const r = zoomed[name] = { from: await under(x, y) };
+    await wheel(x, y, -100); await wheel(x, y, -100); await wheel(x, y, -100); r.near = await under(x, y);
+    must(r.near[2] > 1.4 && Math.hypot(r.near[0] - r.from[0], r.near[1] - r.from[1]) < .01, '滾輪放大後，滑鼠指的地方跑掉了', r); await shot('wheel-' + name + '.png');
+    for (let i = 0; i < 20; i++) await wheel(x, y, -100); r.most = await js('return cam.zoom'); await shot('wheel-' + name + '-most.png');
+    await wheel(x, y, 30, { modifiers: 2 }); r.pinch = await js('return cam.zoom'); must(r.pinch < r.most, '觸控板兩指縮小沒有反應', r);
+    for (let i = 0; i < 30; i++) await wheel(x, y, 100); r.least = await js('return [cam.zoom,cam.panX,cam.panY]'); await shot('wheel-' + name + '-least.png');
+    must(r.most === 6 && r.least[0] === .5 && !r.least[1] && !r.least[2], '滾輪的上下限不對，或縮回去沒有回到正中間', r);
+  }
+  await size(1440, 900); await js(`cam.zoom=1;$('follow').checked=true;dirty=true`); await sleep(1800); await wheel(800, 330, -100);
+  zoomed.follow = await js('return [cam.zoom,cam.panX,cam.panY,Math.hypot(cam.x-she.x,cam.y-she.y)]'); must(zoomed.follow[0] > 1 && !zoomed.follow[1] && !zoomed.follow[2] && zoomed.follow[3] < .01, '跟著女孩時滾輪不對', zoomed.follow);
+  await alone(false); const spot = await js(`const r=$('panel').getBoundingClientRect();return [r.x+r.width/2,r.y+30]`); await wheel(...spot, -100);
+  must(await js('return cam.zoom') === zoomed.follow[0], '在面板上滾動，畫面也跟著縮放');
+  // 放大移到旁邊 → 勾「跟著女孩」→ 縮到最小 → 取消跟著：島要回到正中間
+  await js(`$('follow').checked=false;cam.zoom=1;cam.panX=cam.panY=0;dirty=true`); await sleep(1800);
+  for (let i = 0; i < 6; i++) await wheel(1100, 300, -100);
+  const moved = await js('return Math.hypot(cam.panX,cam.panY)');
+  await js(`$('follow').checked=true;$('follow').oninput()`); await sleep(300);
+  for (let i = 0; i < 20; i++) await wheel(800, 330, 100);
+  await js(`$('follow').checked=false;$('follow').oninput()`); await sleep(1800);
+  zoomed.unfollow = await js('return [cam.zoom,cam.panX,cam.panY]'); must(moved > 10 && zoomed.unfollow[0] === .5 && !zoomed.unfollow[1] && !zoomed.unfollow[2], '跟著女孩時縮小，取消跟著後島沒有回到正中間', [moved, zoomed.unfollow]);
+
   }
 
   /* 3. 用精靈圖工具打開：猜格、逐點比；再從工具匯出，讀回小島 */
@@ -262,6 +289,34 @@ try {
   must(T.faintBox.shown && !T.faintBox.on && !T.faintBox.lights, '邊緣半透明的圖不該自動發光', T.faintBox);
   await click('glow'); T.faintOn = await lights(); must(T.faintOn > 1000, '勾選後應該發光', T.faintOn);
   await js(`$('undo').click()`); must(clean(await js('return islandDiff()')), '樹換回原本的之後不同');
+
+  /* 移除場景裡的東西：每樣都要真的不見、別的東西不動，放回來要和原本一點不差 */
+  T.hidden = {};
+  for (const o of objects) {
+    await pickKind(o.name); await click('hide');
+    const r = T.hidden[o.name] = await js(`const k=chosen(),ids=new Set(THINGS.map((t,i)=>t[0]===k?i+1:0));let left=0,other=0,went=0;
+      if(k===girl)left=walker.color.filter(v=>v).length;
+      for(let i=0;i<W*D*H;i++){const was=base.island.info[i*2],now=island.info[i*2];if(island.color[i*4+3]&&ids.has(now))left++;
+        if(ids.has(was)&&base.island.color[i*4+3])went++;else if([0,1,2,3].some(c=>base.island.color[i*4+c]!==island.color[i*4+c]))other++}
+      return {left,other,went,said:$('said').textContent,button:$('hide').textContent,option:$('kind').selectedOptions[0].text,all:!$('showAll').hidden,lamp:lampAt[2]>0,room:roomAt[2]>0,walk:$('walk').disabled}`);
+    must(!r.left && !r.other && (o.id === 'girl' || r.went) && /移除了/.test(r.said) && r.button === '放回島上' && /已移除/.test(r.option) && r.all, o.name + ' 沒有乾淨移除', r);
+    must(r.lamp === (o.id !== 'lamp') && r.room === (o.id !== 'house') && r.walk === (o.id === 'girl'), o.name + ' 移除後，燈光或女孩的選項不對', r);
+    await click('hide'); must(clean(await back(o)) && await js('return !gone.size&&$("showAll").hidden&&lampAt[2]>0&&roomAt[2]>0'), o.name + ' 放回來和原本不同');
+  }
+  for (const n of ['房子', '女孩', '路燈', '松樹']) { await pickKind(n); await click('hide'); }
+  await shot('hidden-day.png'); await js('setNight(true)'); await shot('hidden-night.png'); await js('setNight(false)');
+  await click('showAll'); must(clean(await js('return islandDiff()')) && clean(await js('return girlDiff()')) && await js('return !$("walk").disabled'), '全部放回來之後和原本不同');
+  await pickKind('房子'); await click('hide'); T.reload = await load(files['房子']); must(/換好了/.test(T.reload) && await js('return !gone.size&&$("hide").textContent==="從島上移除"') && clean(await js('return islandDiff()')), '移除後再讀入圖片，沒有放回來', T.reload);
+  const cuts = () => js(`return [...document.querySelectorAll('.cut')].map(e=>e.hidden)`);
+  await click('hide'); T.cutUsed = await cuts(); must(T.cutUsed.every(Boolean), '移除中、圖已經用上的東西不該出現欄數列數', T.cutUsed); await click('hide'); await click('undo');
+  // 移除中的東西讀到一張看不出格數的圖：欄數列數要出得來，填了才放得回去
+  await pickKind('木箱'); await click('hide');
+  T.hiddenAsk = await load(encode('移除中看不出格數.png', 13, 7, () => [200, 80, 40, 255])); T.cutBad = await cuts();
+  must(/請把欄和列都填上/.test(T.hiddenAsk) && T.cutBad.length > 0 && !T.cutBad.some(Boolean) && await js('return gone.has(chosen())'), '移除中讀到看不出格數的圖，欄數列數沒出來', [T.hiddenAsk, T.cutBad]);
+  await click('undo'); await click('hide'); must(clean(await js('return islandDiff()')), '放回木箱後和原本不同');
+  await pickKind('樹'); T.under = await js(`const n=()=>{let c=0;for(let i=0;i<W*D*H;i++)if(island.color[i*4+3]&&island.info[i*2]===4)c++;return c};
+    shown={l:original(barrel),x:70,y:60};rebuild(tree);const a=n();$('hide').click();const b=n(),said=$('said').textContent;shown=null;rebuild(tree);const c=n();$('hide').click();return {a,b,c,said}`);
+  must(T.under.a > 0 && T.under.a === T.under.b && !T.under.c && /大樹不會/.test(T.under.said) && clean(await js('return islandDiff()')), '有上傳的圖時移除大樹不對', T.under);
 
   /* 5. 真的會用到的情況：改屋頂顏色、女孩換成比較大的角色、路燈換成不發光的 */
   const roof = decode(files['房子']), grid = files['房子'].match(/-[0-9]+欄[0-9]+列/)[0];
